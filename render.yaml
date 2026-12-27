@@ -1,0 +1,11 @@
+# Render Blueprint — Beatify automix server, free plan, no card needed.
+# Render reads this file automatically when you connect the repo.
+services:
+  - type: web
+    name: beatify-automix
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true

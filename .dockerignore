@@ -1,0 +1,21 @@
+# Keep build context lean: free-tier build minutes/cold starts matter.
+# models/ is ignored on purpose — the 83 MB model is fetched and
+# SHA-256-verified at image build by fetch_model.sh, not sent in context.
+.git
+.github
+__pycache__
+*.pyc
+.venv
+venv
+.env
+tests
+*.md
+models/
+cache.db
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+tmp
+.DS_Store

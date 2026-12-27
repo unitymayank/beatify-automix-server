@@ -17,7 +17,18 @@ track_id. GET /analysis/<track_id> is the only track_id lookup.
 import hashlib, json, math, os, re, sqlite3, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote_plus
-import analysis
+# analysis (numpy) imported lazily AFTER bind: on Render free 0.1 CPU
+# numpy import can take tens of seconds; health must answer before it.
+_analysis=None
+_analysis_lock=threading.Lock()
+def analysis_module():
+    global _analysis
+    if _analysis is None:
+        with _analysis_lock:
+            if _analysis is None:
+                import analysis as _a
+                _analysis=_a
+    return _analysis
 
 def _env_int(name, default, lo, hi):
     try:
@@ -96,7 +107,7 @@ def db():
         raise
 
 def _expected_variant_revision():
-    return analysis.cache_variant(), analysis.ANALYSIS_REVISION
+    return analysis_module().cache_variant(), analysis_module().ANALYSIS_REVISION
 
 def cache_get(track_id=None, h=None):
     """Hash lookup when h is given (upload path: track_id is ignored,
@@ -273,12 +284,19 @@ class Handler(BaseHTTPRequestHandler):
         if p.path in ("/health", "/healthz", "/"):
             # Health is exempt from rate limiting (platform probes)
             # and reports the variant actually present on disk.
-            actual = analysis.actual_model_variant()
-            return self.send_json(200, {"ok": True, "schema": analysis.SCHEMA,
+            if _analysis is None:
+                # Still importing numpy: report liveness only, do not
+                # block the platform health probe on the import.
+                return self.send_json(200, {"ok": True,
+                    "schema": "beatify-automix/1", "starting": True,
+                    "beat_this_model": False, "model_variant": None,
+                    "cost": "free"})
+            actual = _analysis.actual_model_variant()
+            return self.send_json(200, {"ok": True, "schema": _analysis.SCHEMA,
                                         "beat_this_model": actual is not None,
                                         "model_variant": actual,
                                         "configured_model_variant":
-                                            analysis.model_variant(),
+                                            _analysis.model_variant(),
                                         "cost": "free"})
         if not rate_ok(self.client_address[0]):
             return self._rate_limited()
@@ -344,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                 "hint": "analyze both tracks first"})
         a["track_id"], b["track_id"] = track_a, track_b
         try:
-            result = analysis.clash_analyses(a, b, float(crossfade))
+            result = analysis_module().clash_analyses(a, b, float(crossfade))
         except ValueError:
             return self.send_json(400, {"error": "bad_clash_request"})
         except Exception:
@@ -413,22 +431,22 @@ class Handler(BaseHTTPRequestHandler):
                                           {"Retry-After": 5})
                 try:
                     deadline = time.monotonic() + ANALYSIS_DEADLINE_S
-                    x = analysis.decode(
+                    x = analysis_module().decode(
                         tmp, max_duration=MAX_DURATION,
                         timeout=max(1.0, deadline - time.monotonic()))
-                    duration = len(x) / analysis.SR
+                    duration = len(x) / analysis_module().SR
                     if duration > MAX_DURATION:
                         return self.send_json(413, {"error": "too_long",
                                                     "max_s": MAX_DURATION})
                     if duration < MIN_DURATION_S:
                         return self.send_json(422, {"error": "too_short",
                                                     "min_s": MIN_DURATION_S})
-                    if analysis.rms(x) < RMS_FLOOR:
+                    if analysis_module().rms(x) < RMS_FLOOR:
                         return self.send_json(422, {"error": "silent_audio"})
                     if time.monotonic() >= deadline:
                         return self.send_json(503, {"error": "analysis_timeout"},
                                               {"Retry-After": 5})
-                    result = analysis.analyze_pcm(x, track_id, deadline=deadline)
+                    result = analysis_module().analyze_pcm(x, track_id, deadline=deadline)
                 finally:
                     _analyze_sem.release()
                 result["audio_sha256"] = h
@@ -450,8 +468,13 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    request_queue_size = 16
+    block_on_close = False
+    request_queue_size = 64
+    allow_reuse_address = True
 
 if __name__ == "__main__":
-    print(f"automix-server on :{PORT}")
-    Server(("0.0.0.0", PORT), Handler).serve_forever()
+    server = Server(("0.0.0.0", PORT), Handler)  # bind first
+    print(f"automix-server on :{PORT}", flush=True)
+    # Warm numpy/analysis in background; /health answers meanwhile.
+    threading.Thread(target=analysis_module, daemon=True).start()
+    server.serve_forever()

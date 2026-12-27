@@ -13,6 +13,7 @@ labels (intro/verse/chorus/bridge/outro), phrase boundaries every
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 
 import numpy as np
 
@@ -42,8 +43,10 @@ class CueCandidate:
 
 
 def _smooth(values: np.ndarray, window: int) -> np.ndarray:
+    values = np.nan_to_num(np.asarray(values, dtype=float),
+                             nan=0.0, posinf=0.0, neginf=0.0)
     if window <= 1 or len(values) < window:
-        return values.astype(float)
+        return values
     kernel = np.ones(window) / window
     return np.convolve(values, kernel, mode="same")
 
@@ -143,10 +146,24 @@ def analyze_structure(
     Returns {"sections", "boundaries", "phrases", "cues"} as plain
     dicts/lists ready to serialise.
     """
-    energy = np.asarray(energy, dtype=float).ravel()
-    novelty = np.asarray(novelty, dtype=float).ravel()
-    chroma = np.asarray(chroma, dtype=float)
-    downbeats = np.asarray(sorted(downbeats), dtype=float).ravel()
+    if isinstance(frame_hop_sec, bool) \
+            or not isinstance(frame_hop_sec, (int, float)) \
+            or not math.isfinite(frame_hop_sec) or frame_hop_sec <= 0:
+        raise ValueError("frame_hop_sec must be a positive finite number")
+    if isinstance(min_section_sec, bool) \
+            or not isinstance(min_section_sec, (int, float)) \
+            or not math.isfinite(min_section_sec) or min_section_sec <= 0:
+        min_section_sec = 8.0
+    energy = np.nan_to_num(np.asarray(energy, dtype=float).ravel(),
+                             nan=0.0, posinf=0.0, neginf=0.0)
+    novelty = np.nan_to_num(np.asarray(novelty, dtype=float).ravel(),
+                              nan=0.0, posinf=0.0, neginf=0.0)
+    chroma = np.nan_to_num(np.asarray(chroma, dtype=float),
+                             nan=0.0, posinf=0.0, neginf=0.0)
+    downbeats = np.asarray(
+        sorted({float(d) for d in downbeats
+                if isinstance(d, (int, float)) and not isinstance(d, bool)
+                and math.isfinite(d) and d >= 0}), dtype=float)
     frames = min(len(energy), len(novelty))
     if frames == 0:
         return {"sections": [], "boundaries": [], "phrases": [], "cues": []}

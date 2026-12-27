@@ -44,6 +44,7 @@ USER appuser
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=7860 \
+    MAX_DURATION_S=600 \
     CACHE_DB=/tmp/cache.db
 # CACHE_DB in /tmp: writable by appuser on every host; cache is
 # disposable by design (recompute is free). On Oracle, point CACHE_DB

@@ -7,12 +7,18 @@ If Beat This! ONNX model + onnxruntime are present, its beat/downbeat
 logits replace the classical tracker (MIT weights, downloaded separately,
 never committed). Any failure degrades to classical with confidence flags.
 """
-import math, os, subprocess, tempfile
+import math, os, re, select, subprocess, tempfile, time
 import numpy as np
 
 SR = 22050
 HOP = 512
 SCHEMA = "beatify-automix/1"
+# Bump when analysis output semantics change; cached rows from another
+# revision (or model variant) are treated as misses by app.py.
+ANALYSIS_REVISION = "2"
+MIN_DURATION_S = 5.0
+RMS_FLOOR = 1e-4
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Model variant: q8 (int8 MatMuls, 23 MB) is the default — Render free has
 # 512 MB RAM / 0.1 CPU and the 83 MB fp32 model made first analysis slow
@@ -20,25 +26,156 @@ SCHEMA = "beatify-automix/1"
 # 502, then 40 s for a 16 s click). Same graph I/O ([1,frames,128] log-mel
 # in, beat/downbeat logits out — verified against the q8 file), so only
 # the weights differ. fp32 stays available for Oracle/phone via env.
-MODEL_FILES = {"q8": "models/beat_this_final0_q8.onnx",
-               "fp32": "models/beat_this_final0.onnx"}
+# Resolved relative to this file, never the process CWD: hosts that
+# start the server from another directory must still find the model
+# fetch_model.sh placed next to analysis.py.
+MODEL_FILES = {"q8": os.path.join(_BASE_DIR, "models", "beat_this_final0_q8.onnx"),
+               "fp32": os.path.join(_BASE_DIR, "models", "beat_this_final0.onnx")}
 
 def model_variant():
+    """Configured variant (MODEL_VARIANT, default q8)."""
     v = os.environ.get("MODEL_VARIANT", "q8").strip().lower()
     return v if v in MODEL_FILES else "q8"
 
-def model_path():
-    """BEAT_THIS_MODEL explicit path wins; else MODEL_VARIANT file."""
-    return os.environ.get("BEAT_THIS_MODEL") or MODEL_FILES[model_variant()]
+def _explicit_model_path():
+    raw = os.environ.get("BEAT_THIS_MODEL")
+    if not raw:
+        return None
+    return raw if os.path.isabs(raw) else os.path.join(_BASE_DIR, raw)
 
-def decode(path):
-    """Decode any audio file to mono float32 PCM at SR via ffmpeg."""
-    cmd = ["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", str(SR),
-           "-f", "f32le", "-"]
-    out = subprocess.run(cmd, capture_output=True, timeout=120)
-    if out.returncode != 0 or len(out.stdout) < SR:
+def actual_model_variant():
+    """Variant actually present on disk: "q8"/"fp32"/"custom", or None
+    when no model file exists (classical fallback). Health reporting
+    and cache keying use this, not the merely-configured variant."""
+    explicit = _explicit_model_path()
+    if explicit:
+        return "custom" if os.path.exists(explicit) else None
+    configured = model_variant()
+    if os.path.exists(MODEL_FILES[configured]):
+        return configured
+    for variant, path in MODEL_FILES.items():
+        if os.path.exists(path):
+            return variant
+    return None
+
+def cache_variant():
+    return actual_model_variant() or "classical"
+
+def model_path():
+    """BEAT_THIS_MODEL explicit path wins; else the configured variant
+    file, falling back to the other variant if only it is present."""
+    explicit = _explicit_model_path()
+    if explicit:
+        return explicit
+    actual = actual_model_variant()
+    return MODEL_FILES[actual or model_variant()]
+
+def max_duration_s():
+    try:
+        v = float(os.environ.get("MAX_DURATION_S", "600"))
+    except (TypeError, ValueError):
+        return 600.0
+    return max(5.0, min(3600.0, v)) if math.isfinite(v) else 600.0
+
+def rms(x):
+    """RMS without a float64 copy of the whole waveform: float64
+    accumulation in 1 s blocks via einsum."""
+    x = np.asarray(x)
+    if len(x) == 0:
+        return 0.0
+    total = 0.0
+    for s in range(0, len(x), SR):
+        seg = x[s:s + SR]
+        total += float(np.einsum("i,i->", seg, seg, dtype=np.float64))
+    value = math.sqrt(total / len(x)) if total > 0 else 0.0
+    return value if math.isfinite(value) else float("inf")
+
+def _check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("analysis deadline exceeded")
+
+def sanitize_finite(obj):
+    """Replace non-finite floats with 0.0 recursively (valid JSON,
+    cache-safe); unwrap numpy scalars."""
+    if isinstance(obj, dict):
+        return {str(k): sanitize_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_finite(v) for v in obj]
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    item = getattr(obj, "item", None)
+    if callable(item):
+        try:
+            return sanitize_finite(item())
+        except Exception:
+            return str(obj)
+    return obj
+
+def decode(path, max_duration=None, timeout=120):
+    """Decode any audio file to mono float32 PCM at SR via ffmpeg.
+
+    Bounded three ways: ffmpeg -t caps output at max_duration+1 s
+    (the +1 lets the caller distinguish "too long" from exactly at
+    the cap), decoded bytes read are capped at that many samples,
+    and a wall-clock timeout kills a stuck decode. Input protocols
+    are whitelisted to plain files so a crafted container cannot make
+    ffmpeg fetch network/pipe sub-resources.
+    """
+    if max_duration is None:
+        max_duration = max_duration_s()
+    if not math.isfinite(max_duration) or max_duration <= 0:
+        max_duration = 600.0
+    cap_samples = int((max_duration + 1) * SR)
+    cap_bytes = cap_samples * 4  # float32
+    cmd = ["ffmpeg", "-nostdin", "-v", "error",
+           "-protocol_whitelist", "file", "-i", path,
+           "-t", f"{max_duration + 1:.3f}",
+           "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"]
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    chunks, total, capped = [], 0, False
+    try:
+        while total <= cap_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                raise TimeoutError("decode deadline exceeded")
+            # select() so a hung ffmpeg producing no output still
+            # hits the deadline instead of blocking in read forever.
+            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not ready:
+                proc.kill()
+                raise TimeoutError("decode deadline exceeded")
+            chunk = os.read(proc.stdout.fileno(),
+                            min(1 << 20, cap_bytes + 4 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap_bytes:
+                capped = True
+                proc.kill()
+                break
+        proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise TimeoutError("decode deadline exceeded")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if proc.stdout:
+            proc.stdout.close()
+    raw = b"".join(chunks)[:cap_bytes]
+    raw = raw[:len(raw) - (len(raw) % 4)]  # whole float32 samples only
+    # Byte/sample check in samples: <5 s of audio is not analyzable.
+    if not capped and proc.returncode != 0:
         raise ValueError("could not decode audio")
-    return np.frombuffer(out.stdout, dtype=np.float32).copy()
+    if len(raw) // 4 < MIN_DURATION_S * SR:
+        raise ValueError("audio too short (under 5s)")
+    return np.frombuffer(raw, dtype=np.float32).copy()
 
 def stft_mag(x):
     """Blockwise STFT magnitude [t, freq]; no per-frame Python list
@@ -63,6 +200,10 @@ def onset_envelope(mag):
 
 def estimate_tempo(onset):
     """Autocorrelation over 40-200 BPM with octave preference near 120."""
+    onset = np.nan_to_num(np.asarray(onset, dtype=np.float64),
+                            nan=0.0, posinf=0.0, neginf=0.0)
+    if len(onset) == 0 or not np.any(onset):
+        return 120.0
     fps = SR / HOP
     o = onset - onset.mean()
     ac = np.correlate(o, o, mode="full")[len(o)-1:]
@@ -75,12 +216,17 @@ def estimate_tempo(onset):
         score = ac[lag] + 0.5 * (ac[lag*2] if lag*2 < len(ac) else 0)
         # log-normal prior centred 120 BPM: fights half/double-time errors
         score *= math.exp(-0.5 * (math.log2(bpm / 120.0) / 0.85) ** 2)
-        if score > best_score:
+        if math.isfinite(score) and score > best_score:
             best, best_score = float(bpm), score
-    return best
+    return best if math.isfinite(best) and best > 0 else 120.0
 
 def track_beats(onset, bpm):
     """Ellis-style DP beat tracking."""
+    onset = np.nan_to_num(np.asarray(onset, dtype=np.float64),
+                            nan=0.0, posinf=0.0, neginf=0.0)
+    if not math.isfinite(bpm) or bpm <= 0:
+        bpm = 120.0
+    bpm = max(40.0, min(220.0, float(bpm)))
     fps = SR / HOP
     period = fps * 60.0 / bpm
     n = len(onset)
@@ -168,6 +314,19 @@ def vocal_activity(mag):
     per_sec = [float(ratio[i:i+fps].mean()) for i in range(0, len(ratio), fps)]
     return [round(min(1.0, max(0.0, (r-0.35)/0.45)), 2) for r in per_sec]
 
+def vocal_segment_dicts(segs, duration):
+    """Emit both "mean" and "score" (same value): consumers written
+    against either name must find it."""
+    out = []
+    for s, e, m in segs:
+        if not all(math.isfinite(v) for v in (s, e, m)) or s >= duration:
+            continue
+        value = round(max(0.0, min(1.0, float(m))), 3)
+        out.append({"start": round(max(0.0, float(s)), 2),
+                    "end": round(min(float(e), duration), 2),
+                    "mean": value, "score": value})
+    return out
+
 def vocal_and_key(mag, duration, n_energy):
     """Jadugar's automix_analysis module: vocal activity + key.
 
@@ -188,14 +347,16 @@ def vocal_and_key(mag, duration, n_energy):
         scores = aa.vocal_activity(binned, freqs)
         bin_sec = bin_frames / fps
         segs = aa.vocal_segments(scores, bin_sec)
-        vocal_segments = [{"start": round(s, 2), "end": round(min(e, duration), 2),
-                           "score": round(m, 3)} for s, e, m in segs if s < duration]
+        vocal_segments = vocal_segment_dicts(segs, duration)
+        scores = np.nan_to_num(np.asarray(scores, dtype=np.float64),
+                                 nan=0.0, posinf=1.0, neginf=0.0)
         # per-second scores, exactly n_energy entries
         per_s = []
         for i in range(n_energy):
             lo, hi = int(i / bin_sec), max(int(i / bin_sec) + 1, int((i + 1) / bin_sec))
             seg = scores[lo:hi]
-            per_s.append(round(float(seg.mean()), 3) if len(seg) else 0.0)
+            per_s.append(round(max(0.0, min(1.0, float(seg.mean()))), 3)
+                         if len(seg) else 0.0)
         kr = aa.detect_key(aa.chroma_from_spectrogram(mag, freqs))
         key = {"key": KEYS[kr.tonic], "mode": kr.mode, "camelot": kr.camelot,
                "name": kr.name, "confidence": round(max(0.0, kr.confidence), 3),
@@ -243,7 +404,7 @@ def _session(model):
     _SESSION.update(path=model, sess=sess)
     return sess
 
-def beat_this_beats(x):
+def beat_this_beats(x, deadline=None):
     """Beat This! final0 ONNX (q8 default, fp32 via MODEL_VARIANT).
     Returns (beats, downbeats) or None. Streaming: log-mel is built one
     1500-frame chunk at a time (30 s, the trained window), never for the
@@ -260,7 +421,13 @@ def beat_this_beats(x):
         # 750-frame chunks (15 s): measured peak RSS 255 MB vs 533 MB at
         # the trained 1500 on a 180 s song, and faster (cache locality).
         # 1500 alone can OOM Render's 512 MB. Env-tunable for big hosts.
-        chunk_frames = int(os.environ.get("BEAT_CHUNK_FRAMES", "750"))
+        try:
+            chunk_frames = int(os.environ.get("BEAT_CHUNK_FRAMES", "750"))
+        except (TypeError, ValueError):
+            chunk_frames = 750
+        # >=200: below that the 2*25 border discard leaves too little
+        # kept context per chunk (and <=50 would not advance at all).
+        chunk_frames = max(200, min(1500, chunk_frames))
         border = 25  # 0.5 s discarded each edge; more chunks = more edges
         window = np.hanning(win).astype(np.float32)
         fb = _mel_filterbank()
@@ -268,6 +435,7 @@ def beat_this_beats(x):
         beats, downs = [], []
         start = 0
         while start < total_frames:
+            _check_deadline(deadline)
             length = min(chunk_frames, total_frames - start)
             if length <= border and start > 0:
                 break
@@ -299,6 +467,8 @@ def beat_this_beats(x):
         if len(beats) < 8:
             return None
         return beats, downs
+    except TimeoutError:
+        raise
     except Exception:
         return None
 
@@ -314,8 +484,9 @@ def structure_features(x, mag, hop_sec=0.5):
     bins = max(1, int(duration / hop_sec))
     energy = np.zeros(bins)
     for i in range(bins):
-        seg = x[int(i*hop_sec*SR):int((i+1)*hop_sec*SR)].astype(np.float64)
-        energy[i] = float(np.sqrt(np.mean(seg**2))) if len(seg) else 0.0
+        seg = x[int(i*hop_sec*SR):int((i+1)*hop_sec*SR)]
+        energy[i] = rms(seg)
+    energy = np.nan_to_num(energy, nan=0.0, posinf=0.0, neginf=0.0)
     if energy.max() > 0:
         energy = energy / energy.max()
     fps = SR / HOP
@@ -340,6 +511,8 @@ def structure_features(x, mag, hop_sec=0.5):
             chroma[i] = chroma_full[lo:hi].mean(axis=0)
     sums = chroma.sum(axis=1, keepdims=True)
     chroma = np.divide(chroma, sums, out=np.zeros_like(chroma), where=sums > 0)
+    novelty = np.nan_to_num(novelty, nan=0.0, posinf=0.0, neginf=0.0)
+    chroma = np.nan_to_num(chroma, nan=0.0, posinf=0.0, neginf=0.0)
     return energy, novelty, chroma
 
 def structure(x, mag, downs, duration):
@@ -373,7 +546,10 @@ def structure(x, mag, downs, duration):
         return sections(mag, duration), [], [], "novelty-fallback"
 
 def cues(beats, downs, secs, duration, bpm):
-    bar = 60.0/bpm*4 if bpm else 2.0
+    if not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or bpm <= 0:
+        bpm = 120.0
+    downs = [d for d in downs if isinstance(d, (int, float)) and math.isfinite(d)]
+    bar = 60.0/max(40.0, min(220.0, float(bpm)))*4
     def snap(t):
         cand = [d for d in downs if abs(d-t) <= bar]
         return round(min(cand, key=lambda d: abs(d-t)), 3) if cand else round(t, 3)
@@ -395,7 +571,9 @@ def bass_swap(mag, downs, duration):
     ratio=low/tot
     per=[float(ratio[int(i*fps):int((i+1)*fps)].mean()) if int(i*fps)<len(ratio) else 0.0
          for i in range(int(duration)+1)]
-    arr=np.array(per); 
+    arr=np.nan_to_num(np.array(per, dtype=np.float64),
+                        nan=0.0, posinf=0.0, neginf=0.0)
+    per=arr.tolist()
     if len(arr)<4 or arr.max()<=0:
         return {"bass_swap_in":None,"bass_swap_out":None,"bass_curve_per_s":[round(v,3) for v in per]}
     norm=arr/arr.max(); step=np.diff(norm)
@@ -413,84 +591,197 @@ def tempo_guard(bpm, beats, onset):
     """Half/double guard + confidence from interval regularity and
     onset strength on beats vs midpoints (subdivision check)."""
     corrected=False
+    if (isinstance(bpm, bool) or not isinstance(bpm, (int, float))
+            or not math.isfinite(bpm) or bpm <= 0):
+        bpm, corrected = 120.0, True
+    bpm = float(bpm)
     while bpm>180: bpm/=2; corrected=True
-    while 0<bpm<60: bpm*=2; corrected=True
+    while bpm<60: bpm*=2; corrected=True
     conf=0.5
-    if len(beats)>4:
-        iv=np.diff(beats); cv=float(np.std(iv)/(np.mean(iv)+1e-9))
-        conf=max(0.1,min(0.98,1.0-cv*3))
+    finite_beats=[float(b) for b in beats
+                  if isinstance(b, (int, float)) and math.isfinite(b)]
+    if len(finite_beats)>4:
+        iv=np.diff(finite_beats)
+        iv=iv[np.isfinite(iv) & (iv > 0)]
+        if len(iv):
+            cv=float(np.std(iv)/(np.mean(iv)+1e-9))
+            if math.isfinite(cv):
+                conf=max(0.1,min(0.98,1.0-cv*3))
     return round(float(bpm),2),round(float(conf),3),corrected
 
 def downbeat_confidence(beats, onset):
-    if len(beats)<8: return 0.3
+    beats=[b for b in beats if isinstance(b, (int, float)) and math.isfinite(b)]
+    if len(beats)<8 or len(onset)==0: return 0.3
     fps=SR/HOP
-    st=[onset[min(len(onset)-1,int(b*fps))] for b in beats]
+    st=[]
+    for b in beats:
+        v=float(onset[min(len(onset)-1,max(0,int(b*fps)))])
+        st.append(v if math.isfinite(v) else 0.0)
     means=[sum(st[p::4])/max(1,len(st[p::4])) for p in range(4)]
     best=max(means); rest=(sum(means)-best)/3
-    return round(float(max(0.1,min(0.98,0.5+ (best-rest)))),3)
+    value=0.5+(best-rest)
+    return round(float(max(0.1,min(0.98,value if math.isfinite(value) else 0.3))),3)
 
 def energy_arc(energy, loud_db):
-    n=len(energy) or 1; t=max(1,n//3)
-    return {"intro":round(float(np.mean(energy[:t])),3) if energy else 0,
-      "middle":round(float(np.mean(energy[t:2*t])),3) if energy else 0,
-      "outro":round(float(np.mean(energy[2*t:])),3) if energy else 0,
-      "peak_time":float(int(np.argmax(energy))) if energy else 0,
+    values=[float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.0
+            for v in (energy or [])]
+    if not isinstance(loud_db, (int, float)) or not math.isfinite(loud_db):
+        loud_db=-120.0
+    if not values:
+        thirds=[0.0, 0.0, 0.0]
+        peak=0.0
+    else:
+        # array_split keeps every third non-empty except for n<3,
+        # where the missing thirds reuse the nearest present value
+        # instead of mean([]) = NaN.
+        parts=[p for p in np.array_split(np.array(values), 3)]
+        thirds=[]
+        for part in parts:
+            if len(part):
+                thirds.append(float(part.mean()))
+            else:
+                thirds.append(thirds[-1] if thirds else float(np.mean(values)))
+        peak=float(int(np.argmax(values)))
+    return {"intro":round(thirds[0],3), "middle":round(thirds[1],3),
+      "outro":round(thirds[2],3), "peak_time":peak,
       "gain_db_to_target":round(float(max(-12,min(12,-14.0-loud_db))),2),
       "target_dbfs_rms":-14.0}
 
 def rerank_candidates(cands, phrases, vocal, key_conf):
     """Harmonic/vocal/phrase rerank: phrase-aligned, low-vocal cues win."""
+    if not isinstance(key_conf, (int, float)) or not math.isfinite(key_conf):
+        key_conf=0.0
+    key_conf=max(0.0,min(1.0,float(key_conf)))
+    phrases=[p for p in phrases if isinstance(p,(int,float)) and math.isfinite(p)]
     out=[]
     for c in cands:
-        t=c["time"]; phrase=min([abs(t-p) for p in phrases],default=99)
+        t=c["time"]
+        if not isinstance(t,(int,float)) or not math.isfinite(t):
+            continue
+        base=c.get("score",0.5)
+        base=max(0.0,min(1.0,float(base))) if isinstance(base,(int,float)) and math.isfinite(base) else 0.5
+        c={**c,"score":round(base,3)}
+        phrase=min([abs(t-p) for p in phrases],default=99)
         phrase_s=1.0 if phrase<0.6 else max(0.0,1-phrase/8)
         vi=int(t); voc=vocal[vi] if 0<=vi<len(vocal) else 0.5
-        score=0.45*c["score"]+0.25*phrase_s+0.20*(1-voc)+0.10*key_conf
+        if not isinstance(voc,(int,float)) or not math.isfinite(voc):
+            voc=0.5
+        voc=max(0.0,min(1.0,float(voc)))
+        score=0.45*base+0.25*phrase_s+0.20*(1-voc)+0.10*key_conf
         out.append({**c,"score":round(float(score),3),
           "score_breakdown":{"base":c["score"],"phrase":round(phrase_s,3),
             "vocal_free":round(1-voc,3),"key_confidence":key_conf}})
     return sorted(out,key=lambda c:-c["score"])
 
+def _clash_vocal(track, name):
+    raw = track.get("vocal_activity")
+    if raw is None:
+        raw = track.get("vocal_activity_per_s")
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError(f"missing vocal_activity for {name}")
+    if len(raw) > 3600:
+        raise ValueError("vocal_activity too long")
+    out = []
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(v):
+            raise ValueError("vocal_activity must be finite numbers")
+        out.append(max(0.0, min(1.0, float(v))))  # clamp range
+    return np.array(out, dtype=np.float64)
+
+def _clash_number(value, default, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value):
+        return default
+    return max(lo, min(hi, float(value)))
+
 def clash_analyses(a,b,crossfade_s=16.0):
     """Best transition A->B from cached analyses: vocal clash window
-    search + Camelot + tempo stretch + energy/gain match."""
+    search + Camelot + tempo stretch + energy/gain match.
+
+    Inputs are validated/clamped here as well as at the HTTP layer:
+    cached JSON is not trusted. Only full crossfade windows count —
+    a truncated tail/head window would understate vocal clash.
+    """
     import automix_analysis as aa
-    va=np.array(a.get("vocal_activity") or a.get("vocal_activity_per_s") or [],dtype=float)
-    vb=np.array(b.get("vocal_activity") or b.get("vocal_activity_per_s") or [],dtype=float)
-    if len(va)==0 or len(vb)==0: raise ValueError("missing vocal_activity")
-    cf=max(1,int(round(crossfade_s)))
-    mix_out=a.get("mix_out") or max(0,len(va)-cf)
-    lo=max(0,int(mix_out)-cf); hi=max(lo,min(len(va)-1,int(mix_out)))
-    # B head should start at its mix_in: shift B vocal accordingly
-    b_start=int(b.get("mix_in") or 0)
-    vb_head=vb[b_start:b_start+cf] if b_start<len(vb) else vb[:cf]
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        raise ValueError("analyses must be objects")
+    if isinstance(crossfade_s, bool) \
+            or not isinstance(crossfade_s, (int, float)) \
+            or not math.isfinite(crossfade_s):
+        raise ValueError("crossfade_s must be a finite number")
+    va=_clash_vocal(a, "track_a"); vb=_clash_vocal(b, "track_b")
+    cf=max(1,min(60,int(round(crossfade_s))))
+    if len(va) < cf or len(vb) < cf:
+        raise ValueError("no full crossfade window fits")
+    mix_out=_clash_number(a.get("mix_out"), len(va)-cf, 0, len(va))
+    lo=max(0,int(mix_out)-cf)
+    hi=max(lo,min(len(va)-cf,int(mix_out)))
+    # B head should start at its mix_in, clamped so the head is full.
+    b_start=int(_clash_number(b.get("mix_in"), 0, 0, len(vb)-cf))
+    vb_head=vb[b_start:b_start+cf]
     offset,result=aa.best_crossfade_window(va,vb_head,cf,lo,hi)
-    cam_a=(a.get("key_detail") or {}).get("camelot"); cam_b=(b.get("key_detail") or {}).get("camelot")
+    def camelot(track):
+        detail=track.get("key_detail")
+        code=detail.get("camelot") if isinstance(detail, dict) else None
+        return code if isinstance(code, str) and re.fullmatch(
+            r"(?:[1-9]|1[0-2])[AB]", code) else None
+    cam_a, cam_b = camelot(a), camelot(b)
     dist=aa.camelot_distance(cam_a,cam_b) if cam_a and cam_b else None
-    bpm_a,bpm_b=a.get("bpm"),b.get("bpm")
-    stretch=round(float((bpm_a/bpm_b-1)*100),2) if bpm_a and bpm_b else None
-    # fold stretch octave
-    if stretch is not None:
-        while stretch>50: stretch=round((stretch/100+1)/2*100-100,2)
-        while stretch<-50: stretch=round((stretch/100+1)*2*100-100,2)
-    gain=round(float((a.get("loudness") or -14)-(b.get("loudness") or -14)),2)
+    bpm_a=_clash_number(a.get("bpm"), None, 20, 400)
+    bpm_b=_clash_number(b.get("bpm"), None, 20, 400)
+    # _clash_number clamps; a bpm outside 20..400 is invalid, not clamped.
+    for raw in (a.get("bpm"), b.get("bpm")):
+        if isinstance(raw,(int,float)) and not isinstance(raw,bool) \
+                and math.isfinite(raw) and not 20 <= raw <= 400:
+            bpm_a = bpm_b = None
+    stretch=None
+    if bpm_a and bpm_b:
+        ratio=bpm_a/bpm_b
+        while ratio>1.5: ratio/=2   # fold octave, finite by construction
+        while ratio<2/3: ratio*=2
+        stretch=round(float((ratio-1)*100),2)
+        if not math.isfinite(stretch):
+            stretch=None
+    loud_a=_clash_number(a.get("loudness"), -14.0, -60, 0)
+    loud_b=_clash_number(b.get("loudness"), -14.0, -60, 0)
+    gain=max(-12.0,min(12.0,round(float(loud_a-loud_b),2)))
     harmonic = dist is not None and dist<=1
-    overall=round(float(max(0.0,min(1.0,0.5*(1-result.score)+0.25*(1-(dist or 6)/6)+0.25*(1-min(abs(stretch or 0),25)/25)))),3)
+    # dist 0 (same key) is the best case, not "missing" -> 6.
+    dist_term=dist if dist is not None else 6
+    stretch_term=abs(stretch) if stretch is not None else 25
+    clash=max(0.0,min(1.0,float(result.score))) \
+        if math.isfinite(result.score) else 1.0
+    peak=max(0.0,min(1.0,float(result.peak))) \
+        if math.isfinite(result.peak) else 1.0
+    overall=round(float(max(0.0,min(1.0,
+        0.5*(1-clash)+0.25*(1-dist_term/6)
+        +0.25*(1-min(stretch_term,25)/25)))),3)
     return {"version":1,"track_a":a.get("track_id"),"track_b":b.get("track_id"),
       "crossfade_start":float(offset),"crossfade_end":float(offset+cf),
       "crossfade_s":float(cf),"b_start_at":float(b_start),
-      "vocal_clash_score":round(float(result.score),3),
-      "vocal_clash_peak":round(float(result.peak),3),
+      "vocal_clash_score":round(clash,3),
+      "vocal_clash_peak":round(peak,3),
       "camelot_a":cam_a,"camelot_b":cam_b,"camelot_distance":dist,
       "harmonic_compatible":harmonic,"tempo_stretch_percent":stretch,
-      "gain_adjust_b_db":max(-12,min(12,gain)),"overall_score":overall,
+      "gain_adjust_b_db":gain,"overall_score":overall,
       "bass_swap_a_out":a.get("bass_swap_out"),"bass_swap_b_in":b.get("bass_swap_in")}
 
-def analyze_pcm(x, track_id=None):
+def analyze_pcm(x, track_id=None, deadline=None):
+    x = np.asarray(x, dtype=np.float32)
     duration = len(x)/SR
+    if duration < MIN_DURATION_S:
+        raise ValueError("audio too short (under 5s)")
+    level = rms(x)
+    if not math.isfinite(level):
+        raise ValueError("audio contains non-finite samples")
+    if level < RMS_FLOOR:
+        raise ValueError("silent audio")
+    _check_deadline(deadline)
     mag = stft_mag(x)
     onset = onset_envelope(mag)
-    bt = beat_this_beats(x)
+    _check_deadline(deadline)
+    bt = beat_this_beats(x, deadline=deadline)
     if bt:
         beats, downs = bt
         if len(downs) < max(2, len(beats) // 8):
@@ -499,28 +790,35 @@ def analyze_pcm(x, track_id=None):
             downs = downbeats(beats, onset)
         method, conf = "beat-this-final0", 0.9
         intervals = np.diff(beats)
+        intervals = intervals[np.isfinite(intervals) & (intervals > 0)]
         bpm = float(60.0/np.median(intervals)) if len(intervals) else 120.0
+        if not math.isfinite(bpm) or bpm <= 0:
+            bpm = 120.0
     else:
         bpm = estimate_tempo(onset)
         beats = track_beats(onset, bpm)
         downs = downbeats(beats, onset)
         method, conf = "classical-onset-dp", 0.6
+    _check_deadline(deadline)
     secs, phrases, cue_candidates, structure_method = structure(x, mag, downs, duration)
-    rms = float(np.sqrt(np.mean(x.astype(np.float64)**2)) + 1e-12)
-    loud = round(20*math.log10(rms), 2)
+    loud = round(20*math.log10(level + 1e-12), 2)
     # energy per 8 bars approx: per-second RMS normalised
-    per = [float(np.sqrt(np.mean(x[i:i+SR].astype(np.float64)**2))) for i in range(0, len(x), SR)]
+    # (rms() accumulates in float64 blocks; no float64 waveform copy)
+    per = [rms(x[i:i+SR]) for i in range(0, len(x), SR)]
     mx = max(per) if per else 1
     energy = [round(p/mx, 2) if mx else 0 for p in per]
     # Client contract v1 (docs/automix-server-client.md): bpm must be
     # 40-220 or the client rejects the whole document; fold octaves.
+    if not math.isfinite(bpm) or bpm <= 0:
+        bpm = 120.0
     while bpm > 220:
         bpm /= 2
-    while 0 < bpm < 40:
+    while bpm < 40:
         bpm *= 2
     cue = cues(beats, downs, secs, duration, bpm)
     # Jadugar's automix_analysis: vocal activity + key (fallback inside).
     # vocal length == energy length by construction (client contract).
+    _check_deadline(deadline)
     vocal, vocal_segs, key_detail, vocal_method = vocal_and_key(mag, duration, len(energy))
     n_curve = len(energy)
     def cand(kind, fallback_time):
@@ -533,7 +831,8 @@ def analyze_pcm(x, track_id=None):
     bpm,tempo_conf,oct_corr=tempo_guard(bpm,beats,onset)
     bass=bass_swap(mag,downs,duration)
     audible = next((float(i) for i, e in enumerate(energy) if e > 0.05), 0.0)
-    return {
+    arc = energy_arc(energy, loud)
+    result = {
         # --- client contract v1 fields (ServerAutomix.kt) ---
         "version": 1, "track_id": track_id,
         "duration": round(duration, 2), "bpm": round(bpm, 2),
@@ -574,9 +873,15 @@ def analyze_pcm(x, track_id=None):
         "downbeat_confidence": downbeat_confidence(beats,onset),
         "bass_swap_in": bass["bass_swap_in"], "bass_swap_out": bass["bass_swap_out"],
         "bass_curve_per_s": bass["bass_curve_per_s"],
-        "energy_arc": energy_arc(energy,loud),
-        "gain_db_to_target": energy_arc(energy,loud)["gain_db_to_target"],
+        "energy_arc": arc,
+        "gain_db_to_target": arc["gain_db_to_target"],
     }
+    # No NaN/Infinity may reach the cache or the client (invalid JSON).
+    return sanitize_finite(result)
 
-def analyze_file(path, track_id=None):
-    return analyze_pcm(decode(path), track_id)
+def analyze_file(path, track_id=None, deadline=None):
+    timeout = 120
+    if deadline is not None:
+        timeout = max(1.0, deadline - time.monotonic())
+    return analyze_pcm(decode(path, timeout=timeout), track_id,
+                       deadline=deadline)

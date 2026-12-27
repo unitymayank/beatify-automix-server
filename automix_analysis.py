@@ -25,6 +25,7 @@ Main entry points:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -57,6 +58,10 @@ def _as_spectrogram(spectrogram, freqs):
         raise ValueError("spectrogram must be 2-D (frames, freq_bins)")
     if freqs.ndim != 1 or freqs.shape[0] != spec.shape[1]:
         raise ValueError("freqs must be 1-D with one entry per freq bin")
+    if not np.isfinite(spec).all():
+        spec = np.nan_to_num(spec, nan=0.0, posinf=0.0, neginf=0.0)
+    if not np.isfinite(freqs).all():
+        freqs = np.nan_to_num(freqs, nan=0.0, posinf=0.0, neginf=0.0)
     return (spec if spec.min(initial=0) >= 0 else np.maximum(spec, 0.0)), freqs
 
 
@@ -122,7 +127,14 @@ def vocal_segments(scores, frame_seconds: float, threshold: float = 0.5,
                    min_seconds: float = 0.3, smooth_window: int = 3):
     """Threshold vocal scores into (start_s, end_s, mean_score) segments
     with hysteresis (enter at threshold, exit at threshold - 0.15)."""
-    scores = _smooth(np.asarray(scores, dtype=float), smooth_window)
+    if isinstance(frame_seconds, bool) or not isinstance(frame_seconds, (int, float)) \
+            or not math.isfinite(frame_seconds) or frame_seconds <= 0:
+        raise ValueError("frame_seconds must be a positive finite number")
+    threshold = max(0.0, min(1.0, float(threshold))) \
+        if isinstance(threshold, (int, float)) and math.isfinite(threshold) else 0.5
+    raw = np.asarray(scores, dtype=float)
+    raw = np.clip(np.nan_to_num(raw, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    scores = _smooth(raw, smooth_window)
     segments = []
     start = None
     for i, score in enumerate(scores):
@@ -166,6 +178,11 @@ def camelot_code(tonic: int, mode: str) -> str:
 def camelot_distance(code_a: str, code_b: str) -> int:
     """Wheel distance: 0 same, 1 adjacent/relative, up to 6 opposite."""
     def parse(code):
+        if not isinstance(code, str) or len(code) < 2 \
+                or code[-1].upper() not in ("A", "B") \
+                or not code[:-1].isdigit() \
+                or not 1 <= int(code[:-1]) <= 12:
+            raise ValueError("invalid Camelot code")
         return int(code[:-1]), code[-1].upper()
     num_a, letter_a = parse(code_a)
     num_b, letter_b = parse(code_b)
@@ -202,6 +219,9 @@ def detect_key(chroma) -> KeyResult:
     chroma = np.asarray(chroma, dtype=float)
     if chroma.shape != (12,):
         raise ValueError("chroma must be a 12-vector")
+    if not np.isfinite(chroma).all():
+        raise ValueError("chroma must be finite")
+    chroma = np.maximum(chroma, 0.0)
     if chroma.sum() <= 0:
         raise ValueError("chroma is silent; cannot detect key")
     results = []
@@ -224,7 +244,9 @@ def detect_key(chroma) -> KeyResult:
 
 def energy_curve(spectrogram, smooth_window: int = 5) -> np.ndarray:
     """Normalised per-frame energy 0..1 (peak frame = 1)."""
-    spec = np.maximum(np.asarray(spectrogram, dtype=float), 0.0)
+    spec = np.maximum(np.nan_to_num(
+        np.asarray(spectrogram, dtype=np.float32),
+        nan=0.0, posinf=0.0, neginf=0.0), 0.0)
     if spec.ndim != 2:
         raise ValueError("spectrogram must be 2-D (frames, freq_bins)")
     energy = np.sqrt((spec ** 2).sum(axis=1))
@@ -235,7 +257,8 @@ def energy_curve(spectrogram, smooth_window: int = 5) -> np.ndarray:
 
 def loudness_db_curve(waveform, frame_len: int = 2048, hop: int | None = None) -> np.ndarray:
     """Per-frame RMS loudness in dBFS from a mono waveform."""
-    wave = np.asarray(waveform, dtype=float)
+    wave = np.nan_to_num(np.asarray(waveform, dtype=np.float32),
+                           nan=0.0, posinf=0.0, neginf=0.0)
     if wave.ndim != 1:
         raise ValueError("waveform must be 1-D mono")
     hop = hop or frame_len
@@ -261,8 +284,12 @@ def vocal_clash(scores_a, scores_b, offset_frames: int = 0) -> ClashResult:
     """Vocal clash if track B starts `offset_frames` into track A
     (negative offset = B starts before A). Overlap per frame is
     min(a, b): both singing at once is what clashes."""
-    a = np.asarray(scores_a, dtype=float)
-    b = np.asarray(scores_b, dtype=float)
+    if isinstance(offset_frames, bool) or not isinstance(offset_frames, (int, np.integer)):
+        raise ValueError("offset_frames must be an integer")
+    a = np.clip(np.nan_to_num(np.asarray(scores_a, dtype=float),
+                nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    b = np.clip(np.nan_to_num(np.asarray(scores_b, dtype=float),
+                nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
     start_a = max(offset_frames, 0)
     start_b = max(-offset_frames, 0)
     length = min(len(a) - start_a, len(b) - start_b)
@@ -282,21 +309,36 @@ def best_crossfade_window(scores_a, scores_b, crossfade_frames: int,
                           search_start: int, search_end: int):
     """Offset in [search_start, search_end] minimising vocal clash over a
     crossfade of `crossfade_frames` (B's head over A's tail region).
-    Returns (offset, ClashResult)."""
+    Returns (offset, ClashResult).
+
+    Only FULL windows are considered: the whole crossfade must fit in
+    both A (at the offset) and B's head. A truncated window would
+    understate clash and could pick an offset past A's end.
+    """
+    for name, value in (("crossfade_frames", crossfade_frames),
+                        ("search_start", search_start),
+                        ("search_end", search_end)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ValueError(f"{name} must be an integer")
     if crossfade_frames <= 0:
         raise ValueError("crossfade_frames must be positive")
     if search_end < search_start:
         raise ValueError("search_end must be >= search_start")
+    a = np.clip(np.nan_to_num(np.asarray(scores_a, dtype=float),
+                nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    b = np.clip(np.nan_to_num(np.asarray(scores_b, dtype=float),
+                nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    if len(b) < crossfade_frames:
+        raise ValueError("no full crossfade window fits the given scores")
+    last_offset = len(a) - crossfade_frames
+    lo = max(0, int(search_start))
+    hi = min(int(search_end), last_offset)
+    if hi < lo:
+        raise ValueError("no full crossfade window fits the given scores")
+    head_b = b[:crossfade_frames]
     best_offset, best = None, None
-    for offset in range(search_start, search_end + 1):
-        window_a = np.asarray(scores_a, dtype=float)[offset:offset + crossfade_frames]
-        window_b = np.asarray(scores_b, dtype=float)[:crossfade_frames]
-        length = min(len(window_a), len(window_b))
-        if length == 0:
-            continue
-        result = vocal_clash(window_a[:length], window_b[:length])
+    for offset in range(lo, hi + 1):
+        result = vocal_clash(a[offset:offset + crossfade_frames], head_b)
         if best is None or result.score < best.score:
             best_offset, best = offset, result
-    if best is None:
-        raise ValueError("no crossfade window fits the given scores")
     return best_offset, best

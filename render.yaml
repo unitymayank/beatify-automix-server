@@ -12,3 +12,5 @@ services:
     envVars:
       - key: MODEL_VARIANT
         value: q8
+      - key: MAX_DURATION_S
+        value: "600"

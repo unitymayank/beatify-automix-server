@@ -9,3 +9,6 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     autoDeploy: true
+    envVars:
+      - key: MODEL_VARIANT
+        value: q8

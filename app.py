@@ -97,9 +97,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path)
         if p.path in ("/health", "/healthz", "/"):
-            model = os.path.exists(os.environ.get("BEAT_THIS_MODEL", "models/beat_this_final0.onnx"))
+            model = os.path.exists(analysis.model_path())
             return self.send_json(200, {"ok": True, "schema": analysis.SCHEMA,
-                                        "beat_this_model": model, "cost": "free"})
+                                        "beat_this_model": model,
+                                        "model_variant": analysis.model_variant(),
+                                        "cost": "free"})
         m = re.match(r"/analysis/(.+)", p.path)
         if m:
             tid = unquote_plus(m.group(1))
@@ -113,6 +115,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {"error": "not_found"})
     def do_POST(self):
         p = urlparse(self.path)
+        if p.path == "/clash":
+            if not rate_ok(self.client_address[0]):
+                return self.send_json(429, {"error": "rate_limited"})
+            length = int(self.headers.get("Content-Length", 0))
+            if length <= 0 or length > 65536:
+                return self.send_json(413, {"error": "bad_body"})
+            try:
+                req = json.loads(self.rfile.read(length))
+                a = cache_get(track_id=req["track_a"]); b = cache_get(track_id=req["track_b"])
+                if not a or not b:
+                    return self.send_json(404, {"error": "not_cached",
+                        "hint": "analyze both tracks first"})
+                a["track_id"], b["track_id"] = req["track_a"], req["track_b"]
+                return self.send_json(200, analysis.clash_analyses(
+                    a, b, float(req.get("crossfade_s", 16))))
+            except Exception as e:
+                return self.send_json(400, {"error": "bad_clash_request", "detail": str(e)})
         if p.path != "/analyze":
             return self.send_json(404, {"error": "not_found"})
         if not rate_ok(self.client_address[0]):

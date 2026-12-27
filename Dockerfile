@@ -28,13 +28,16 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=appuser:appuser app.py analysis.py song_structure.py \
      automix_analysis.py fetch_model.sh ./
 
-# Beat This! final0 (MIT, 83 MB) baked into the image at build,
-# SHA-256-verified by fetch_model.sh, never committed to git and never
-# downloaded at container start (ephemeral hosts lose it on spin-down).
-# SKIP_MODEL=1 builds a classical-only image (~200 MB smaller) for
-# 512 MB tiers where fp32 model + onnxruntime may OOM.
+# Beat This! final0 baked into the image at build, SHA-256-verified by
+# fetch_model.sh, never committed to git and never downloaded at
+# container start (ephemeral hosts lose it on spin-down).
+# MODEL_VARIANT=q8 (default, 23 MB int8) fits Render free 512 MB/0.1 CPU;
+# fp32 (83 MB) is for Oracle/phone: --build-arg MODEL_VARIANT=fp32.
+# SKIP_MODEL=1 builds a classical-only image.
 ARG SKIP_MODEL=0
-RUN if [ "$SKIP_MODEL" != "1" ]; then sh fetch_model.sh; fi \
+ARG MODEL_VARIANT=q8
+ENV MODEL_VARIANT=$MODEL_VARIANT
+RUN if [ "$SKIP_MODEL" != "1" ]; then MODEL_VARIANT=$MODEL_VARIANT sh fetch_model.sh; fi \
     && chown -R appuser:appuser /app
 
 USER appuser

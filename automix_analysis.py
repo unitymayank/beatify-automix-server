@@ -49,13 +49,15 @@ F0_RANGE_HZ = (80.0, 400.0)
 
 
 def _as_spectrogram(spectrogram, freqs):
-    spec = np.asarray(spectrogram, dtype=float)
-    freqs = np.asarray(freqs, dtype=float)
+    # float32, not float64: a 3-min spectrogram is 30 MB at float32 and
+    # the float64 copy + maximum() copy spiked +122 MB (512 MB tier).
+    spec = np.asarray(spectrogram, dtype=np.float32)
+    freqs = np.asarray(freqs, dtype=np.float32)
     if spec.ndim != 2:
         raise ValueError("spectrogram must be 2-D (frames, freq_bins)")
     if freqs.ndim != 1 or freqs.shape[0] != spec.shape[1]:
         raise ValueError("freqs must be 1-D with one entry per freq bin")
-    return np.maximum(spec, 0.0), freqs
+    return (spec if spec.min(initial=0) >= 0 else np.maximum(spec, 0.0)), freqs
 
 
 def _harmonicity(frame: np.ndarray, freqs: np.ndarray) -> float:

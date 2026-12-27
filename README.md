@@ -45,12 +45,13 @@ vocal_activity_per_s[], cues{mix_in,mix_out,phrase_bars,first_downbeat,
 last_downbeat}, method, confidence, audio_sha256, cached`
 
 Env: `PORT` (7860), `MAX_UPLOAD_MB` (30), `MAX_DURATION_S` (900),
-`RATE_PER_MIN` (20), `CACHE_DB`, `BEAT_THIS_MODEL`.
+`RATE_PER_MIN` (20), `CACHE_DB`, `MODEL_VARIANT` (`q8` default / `fp32`), `BEAT_THIS_MODEL` (explicit path override).
 
 ## Run locally
 ```
 pip install -r requirements.txt   # numpy + onnxruntime; ffmpeg required
-sh fetch_model.sh                 # optional but recommended (83 MB)
+sh fetch_model.sh                 # q8 model, 23 MB (default)
+MODEL_VARIANT=fp32 sh fetch_model.sh  # full precision, 83 MB (Oracle/phone)
 python app.py                     # :7860
 python tests/test_server.py
 ```
@@ -89,10 +90,15 @@ Steps:
    (30-day abandonment rule).
 
 ### 2. Render free (no-card fallback)
-512 MB RAM / 0.1 CPU, spins down after 15 idle minutes (~1 min wake +
-model load), 750 free instance-hours/month, ephemeral disk. 512 MB is
-borderline with the fp32 model — peak RAM/inference time there are
-unverified; if it OOMs, rebuild with `SKIP_MODEL=1` (classical-only).
+512 MB RAM / 0.1 CPU, spins down after 15 idle minutes (~1 min wake),
+750 free instance-hours/month, ephemeral disk. Default model is q8
+(23 MB int8, `MODEL_VARIANT=q8`): live fp32 test 2026-12-27 gave a 502
+then 40 s for a 16 s click — a real song would blow the client's 45 s
+upload timeout. q8 + 750-frame chunks + cached session: local synthetic
+180 s song 6.6 s, peak RSS 375 MB, exact 120 BPM. Render 0.1 CPU will
+be slower than local; first song after wake is the slow one, cache and
+prefetch cover the rest. fp32 (`MODEL_VARIANT=fp32`) is for
+Oracle/phone only.
 
 Steps:
 1. Sign up (GitHub login works). **Add no payment method, ever** —
@@ -136,3 +142,28 @@ for anything.
 Beat This! — Foscarin, Schluter, Widmer (CPJKU, ISMIR 2024), MIT.
 ONNX conversion: Chokkov/beat-this-onnx (pinned SHA-256 in fetch_model.sh).
 Upstream training-data caveat applies; see NOTICE-BEATIFY.md.
+
+## Best-of-best free stack (2026-12-27 upgrade)
+Render free = 512 MB RAM / 0.1 CPU. Within that, the strongest
+commercial-safe free stack is: **Beat This! final0** (MIT, SOTA beat/
+downbeat) + classical novelty structure with chroma-repetition labels
++ vocal/key heuristics + DJ features computed from cached analyses:
+bass-swap in/out timing (low-band step, downbeat-snapped),
+phrase/vocal/key reranked mix candidates, tempo half/double guard with
+confidence, downbeat confidence, loudness gain-to-target (-14 dBFS RMS)
+and energy arc. `POST /clash {track_a, track_b, crossfade_s}` returns
+the lowest vocal-clash crossfade window plus Camelot distance,
+tempo-stretch %, gain adjustment and overall transition score — both
+tracks must already be cached.
+
+Heavier models deliberately excluded, honestly:
+- **HTDemucs** (MIT): ~166 MB fp16 weights, separation on 0.1 CPU takes
+  many minutes/song and risks OOM beside the 83 MB beat model.
+- **Mel-Band RoFormer** (~913 MB checkpoint): exceeds 512 MB RAM alone.
+- **All-In-One** (MIT): needs Demucs stems + PyTorch/NATTEN/madmom;
+  madmom weights are non-commercial and the stack will not fit.
+- **SongFormer**: checkpoint embeds MuQ weights, CC-BY-NC
+  (non-commercial) and ~0.7B params / GBs of RAM.
+- **Essentia/madmom weights**: non-commercial licenses.
+Adding any of these would break the free tier or the license, so the
+server extracts maximum DJ value from the model that fits.
